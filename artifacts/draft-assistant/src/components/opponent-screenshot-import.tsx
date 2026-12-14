@@ -18,13 +18,16 @@ export interface ScreenshotImportTarget {
   title: string;
   description: string;
   replacementNote: string;
-  confirmation: string;
   reviewRows: (rows: LineupScreenshotRow[]) => LineupImportRow[];
   validate: (rows: LineupImportRow[]) => void;
   slotOptions: (row: LineupImportRow) => WeeklySlot[];
   apply: (rows: LineupImportRow[], ilConfirmed: boolean) => void;
   successMessage: (count: number) => string;
   applyLabel: (count: number) => string;
+  /** Non-IL players a complete roster has; a clean read with fewer is reviewed, not auto-applied. */
+  completeCount: number;
+  /** Snapshot taken just before applying; the returned function restores it. */
+  capture: () => () => void;
 }
 type Edit = { playerId?: string; slotId?: string; skip?: boolean };
 const TIMEOUT_MS = 100_000;
@@ -57,6 +60,8 @@ function PlayerPick({ players, value, hint, onChange, id }: { players: Player[];
 
 export function LineupScreenshotImport({ target, onImported }: { target: ScreenshotImportTarget; onImported: () => void }) {
   const { demo, players, slots } = target;
+  const onImportedRef = useRef(onImported);
+  onImportedRef.current = onImported;
   const [open, setOpen] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState('');
@@ -69,15 +74,21 @@ export function LineupScreenshotImport({ target, onImported }: { target: Screens
   const [error, setError] = useState('');
   const [applyError, setApplyError] = useState('');
   const [ilOk, setIlOk] = useState(false);
-  const [lockOk, setLockOk] = useState(false);
+  const [done, setDone] = useState<{ message: string; undo: (() => void) | null } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [status, setStatus] = useState('');
+  const warningsRef = useRef<string[]>([]);
+  warningsRef.current = warnings;
   const token = useRef(0);
   const urlRef = useRef('');
   const inputRef = useRef<HTMLInputElement>(null);
   const mutation = useReadLineupScreenshot({ mutation: { retry: false, gcTime: 0 } });
   const readFn = useRef(mutation.mutateAsync);
   readFn.current = mutation.mutateAsync;
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const rawRef = useRef<LineupScreenshotRow[]>([]);
+  rawRef.current = raw;
 
   const setImage = useCallback((f: File | null) => {
     if (urlRef.current) URL.revokeObjectURL(urlRef.current);
@@ -89,7 +100,7 @@ export function LineupScreenshotImport({ target, onImported }: { target: Screens
   const reset = useCallback(() => {
     token.current++;
     setImage(null); setRaw([]); setWarnings([]); setMerged(0); setCaptures(0); setEdits({});
-    setReading(false); setError(''); setApplyError(''); setIlOk(false); setLockOk(false); setDragging(false);
+    setReading(false); setError(''); setApplyError(''); setIlOk(false); setDone(null); setDragging(false);
   }, [setImage]);
   const onOpenChange = (v: boolean) => {
     if (!v) { mutation.reset(); reset(); }
@@ -100,7 +111,8 @@ export function LineupScreenshotImport({ target, onImported }: { target: Screens
     if (!f || reading) return;
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(f.type)) { setError('Choose a PNG, JPEG or WebP screenshot.'); return; }
     if (f.size > 12 * 1024 * 1024) { setError('Choose a screenshot under 12 MB, or crop it first.'); return; }
-    setImage(f); setLockOk(false); setIlOk(false);
+    setImage(f); setIlOk(false); setDone(null);
+    void read(f);
   };
   const onPaste = (e: ClipboardEvent) => {
     const item = Array.from(e.clipboardData?.items ?? []).find(i => i.type.startsWith('image/'));
@@ -129,12 +141,31 @@ export function LineupScreenshotImport({ target, onImported }: { target: Screens
   };
   const onDrop = (e: DragEvent) => { e.preventDefault(); setDragging(false); accept(e.dataTransfer.files?.[0]); };
 
-  const read = async () => {
-    if (!file || reading) return;
+  /** One-step path: a clean, complete read is applied immediately; anything else stays in review. */
+  const autoApply = (nextRaw: LineupScreenshotRow[], nextWarnings: string[]) => {
+    const t = targetRef.current;
+    if (nextWarnings.length || !nextRaw.length) return;
+    try {
+      const list = t.reviewRows(nextRaw);
+      if (list.some(r => !r.playerId || r.uncertain || !r.slotId)) return;
+      const byId = new Map(t.slots.map(s => [s.id, s]));
+      const il = list.filter(r => byId.get(r.slotId)?.kind === 'il').length;
+      if (list.length - il < t.completeCount) return;
+      t.validate(list);
+      const undo = t.capture();
+      t.apply(list, il > 0);
+      const message = t.successMessage(list.length);
+      setStatus(message);
+      reset(); setDone({ message, undo }); onImportedRef.current();
+    } catch { /* fall back to the review list */ }
+  };
+
+  const read = async (img: File | null = file) => {
+    if (!img || reading) return;
     const mine = ++token.current;
     setReading(true); setError('');
     try {
-      const input = await prepareScreenshot(file);
+      const input = await prepareScreenshot(img);
       if (token.current !== mine) return;
       let timer = 0;
       const result = await Promise.race([
@@ -142,7 +173,8 @@ export function LineupScreenshotImport({ target, onImported }: { target: Screens
         new Promise<never>((_, rej) => { timer = window.setTimeout(() => rej(new Error('Reading timed out. Try again, or crop the screenshot to the roster column.')), TIMEOUT_MS); }),
       ]).finally(() => window.clearTimeout(timer));
       if (token.current !== mine) return;
-      const have = new Set(raw.map(r => `${norm(r.name)}|${r.slot}`));
+      const prior = rawRef.current;
+      const have = new Set(prior.map(r => `${norm(r.name)}|${r.slot}`));
       const fresh: LineupScreenshotRow[] = [];
       let dup = 0;
       for (const r of result.rows) {
@@ -152,9 +184,12 @@ export function LineupScreenshotImport({ target, onImported }: { target: Screens
         // reading must remain visible so validation can flag them.
         fresh.push(r);
       }
-      setRaw(p => [...p, ...fresh]); setMerged(m => m + dup); setCaptures(c => c + 1);
-      setWarnings(p => [...p, ...result.warnings]);
-      setImage(null); setLockOk(false); setIlOk(false);
+      const nextRaw = [...prior, ...fresh];
+      const nextWarnings = [...warningsRef.current, ...result.warnings];
+      setRaw(nextRaw); setMerged(m => m + dup); setCaptures(c => c + 1);
+      setWarnings(nextWarnings);
+      setImage(null); setIlOk(false);
+      autoApply(nextRaw, nextWarnings);
     } catch (e) {
       if (token.current === mine) setError(apiMessage(e));
     } finally { if (token.current === mine) { setReading(false); mutation.reset(); } }
@@ -165,7 +200,7 @@ export function LineupScreenshotImport({ target, onImported }: { target: Screens
   const rows: LineupImportRow[] = useMemo(() => base.map((r, i) => ({ ...r, ...edits[keys[i]!] } as LineupImportRow)), [base, edits, keys]);
   const patch = (i: number, e: Edit) => {
     setEdits(p => ({ ...p, [keys[i]!]: { ...p[keys[i]!], ...e } }));
-    setApplyError(''); setLockOk(false); setIlOk(false);
+    setApplyError(''); setIlOk(false);
   };
 
   const blocking = useMemo(() => {
@@ -178,13 +213,36 @@ export function LineupScreenshotImport({ target, onImported }: { target: Screens
   const unresolved = used.filter(r => !r.playerId).length;
   const flagged = rows.filter(r => !r.skip && (r.uncertain || !r.playerId)).length;
   const existing = target.existing;
-  const canApply = rows.length > 0 && !reading && !file && !blocking && lockOk && (!hasIl || ilOk);
+  const canApply = rows.length > 0 && !reading && !file && !blocking && (!hasIl || ilOk);
+
+  const undo = () => {
+    try { done?.undo?.(); setDone({ message: 'Import undone. Your previous roster is back.', undo: null }); setStatus('Import undone.'); }
+    catch (e) { setApplyError(errMsg(e)); }
+  };
+
+  // Ctrl/Cmd+V anywhere on the page opens the importer and reads the pasted screenshot.
+  useEffect(() => {
+    if (open || demo) return;
+    const onDocPaste = (e: globalThis.ClipboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      const f = Array.from(e.clipboardData?.items ?? []).find(i => i.type.startsWith('image/'))?.getAsFile();
+      if (!f) return;
+      e.preventDefault();
+      setOpen(true); accept(f);
+    };
+    document.addEventListener('paste', onDocPaste);
+    return () => document.removeEventListener('paste', onDocPaste);
+  });
 
   const apply = () => {
     try {
+      const undo = target.capture();
       target.apply(rows, hasIl && ilOk);
-      setStatus(target.successMessage(used.length));
-      reset(); setOpen(false); onImported();
+      const message = target.successMessage(used.length);
+      setStatus(message);
+      reset(); setDone({ message, undo }); onImported();
     } catch (e) { setApplyError(errMsg(e)); }
   };
 
@@ -198,12 +256,21 @@ export function LineupScreenshotImport({ target, onImported }: { target: Screens
             <DialogTitle>{target.title}</DialogTitle>
             <DialogDescription>{target.description}</DialogDescription>
           </DialogHeader>
-          <p className="text-[11px] text-muted-foreground">Gemini receives the image only when you press Read screenshot; usage is billed to your Google API account. This app does not save images. Crop out personal information. PNG, JPEG or WebP, up to 12 MB before resizing.</p>
+          <p className="text-[11px] text-muted-foreground">Gemini receives the image as soon as you paste or choose it, and a clean, complete read is applied right away (you can undo it); usage is billed to your Google API account. This app does not save images. Crop out personal information. PNG, JPEG or WebP, up to 12 MB before resizing.</p>
           <div role="status" aria-live="polite" className="text-xs text-muted-foreground" data-testid="text-import-status">
-            {reading ? 'Reading screenshot...' : rows.length ? `${rows.length} rows read from ${captures} screenshot${captures === 1 ? '' : 's'}. ${used.length} selected, ${flagged} need attention${merged ? `, ${merged} repeated row${merged === 1 ? '' : 's'} merged` : ''}.` : 'No rows read yet.'}
+            {done ? '' : reading ? 'Reading screenshot...' : rows.length ? `${rows.length} rows read from ${captures} screenshot${captures === 1 ? '' : 's'}. ${used.length} selected, ${flagged} need attention${merged ? `, ${merged} repeated row${merged === 1 ? '' : 's'} merged` : ''}.` : 'No rows read yet.'}
           </div>
 
-          {(!rows.length || file) && (
+          {done && (
+            <div className="space-y-2 rounded-md border bg-card p-3 text-sm" data-testid="panel-import-done">
+              <p className="font-semibold">{done.message}</p>
+              <div className="flex flex-wrap justify-end gap-2">
+                {done.undo && <button type="button" className={btn.ghost} onClick={undo} data-testid="button-import-undo">Undo import</button>}
+                <button type="button" className={btn.primary} onClick={() => onOpenChange(false)} data-testid="button-import-close">Done</button>
+              </div>
+            </div>
+          )}
+          {!done && (!rows.length || file) && (
             <div className="space-y-2">
               <div
                 className={`rounded-lg border-2 border-dashed p-3 text-center text-xs ${dragging ? 'border-primary bg-secondary' : 'border-input'}`}
@@ -213,7 +280,7 @@ export function LineupScreenshotImport({ target, onImported }: { target: Screens
                   <button type="button" className={`${btn.ghost} !py-1 !text-xs`} onClick={pasteButton} disabled={reading} data-testid="button-paste-image">Paste image</button>
                   <button type="button" className={`${btn.ghost} !py-1 !text-xs`} onClick={() => inputRef.current?.click()} disabled={reading} data-testid="button-browse-image">Browse</button>
                   <input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp" className="sr-only" tabIndex={-1} aria-label="Upload screenshot" onChange={e => { accept(e.target.files?.[0]); e.target.value = ''; }} data-testid="input-import-file" />
-                  <button type="button" className={`${btn.primary} !py-1 !text-xs`} onClick={read} disabled={!file || reading} data-testid="button-read-screenshot">{reading ? 'Reading...' : error && file ? 'Retry reading' : 'Read screenshot'}</button>
+                  {file && error && <button type="button" className={`${btn.primary} !py-1 !text-xs`} onClick={() => void read()} disabled={reading} data-testid="button-read-screenshot">Retry reading</button>}
                   {file && <button type="button" className={`${btn.ghost} !py-1 !text-xs`} disabled={reading} onClick={() => setImage(null)} data-testid="button-discard-image">Discard image</button>}
                 </div>
               </div>
@@ -252,7 +319,6 @@ export function LineupScreenshotImport({ target, onImported }: { target: Screens
               {applyError && <Notice tone="error" testId="text-import-apply-error">{applyError}</Notice>}
               <div className="space-y-2 rounded-md border bg-card p-2 text-xs">
                 <p>Saved roster currently has <strong>{existing}</strong> player{existing === 1 ? '' : 's'}. Applying <strong>replaces</strong> it with the {used.length} selected. {target.replacementNote}</p>
-                <label className="flex items-start gap-2"><input type="checkbox" className="mt-0.5" checked={lockOk} onChange={e => setLockOk(e.target.checked)} data-testid="checkbox-import-confirm" /><span>{target.confirmation}</span></label>
                 {hasIl && <label className="flex items-start gap-2"><input type="checkbox" className="mt-0.5" checked={ilOk} onChange={e => setIlOk(e.target.checked)} data-testid="checkbox-import-il" /><span>I confirm the players in IL slots really occupy Yahoo IL slots. An Out status alone does not prove it.</span></label>}
               </div>
               <div className="flex flex-wrap justify-end gap-2">
@@ -275,7 +341,6 @@ export function OpponentScreenshotImport({ w, onImported }: { w: W; onImported: 
     title: 'Import opponent lineup',
     description: 'Paste your opponent’s Yahoo lineup, including the left position column. Review every row before replacing their lineup.',
     replacementNote: 'Your own lineup and games overrides for retained players are kept; overrides for removed players are dropped.',
-    confirmation: `I reviewed every name and slot for my opponent’s locked lineup, ${w.planner.start} through ${w.planner.end}. Applying replaces their entire roster with the selected rows above; any existing players not included here will be removed.`,
     reviewRows: raw => screenshotReviewRows({ rows: raw, warnings: [] }, players, w.slots),
     validate: rows => { importOpponentLineup(w.planner, rows, players, w.slots, true); },
     slotOptions: row => {
@@ -285,5 +350,7 @@ export function OpponentScreenshotImport({ w, onImported }: { w: W; onImported: 
     apply: (rows, ilConfirmed) => w.importOpponent(rows, ilConfirmed),
     successMessage: count => `Imported ${count} opponent player${count === 1 ? '' : 's'}.`,
     applyLabel: count => `Replace opponent with ${count}`,
+    completeCount: w.draft.state.settings.rosterSlots.length,
+    capture: () => { const prev = w.planner; return () => w.draft.updateMatchup(prev); },
   }} />;
 }

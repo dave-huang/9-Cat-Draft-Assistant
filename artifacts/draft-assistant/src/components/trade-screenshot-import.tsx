@@ -13,12 +13,13 @@ export function TradeScreenshotImport({ t, partnerId, onImported }: { t: TradesH
     title: `Import roster: ${partner.name}`,
     description: 'Paste or upload this team’s Yahoo lineup, including the left position column. Include active, bench and IL players; add more screenshots if the roster spans multiple images.',
     replacementNote: 'Only this saved trade partner changes. Your Weekly matchup, your team and other trade partners stay unchanged. Active and bench players are both Regular for trades.',
-    confirmation: 'I reviewed every player and Regular / IL designation. Replace this saved trade partner’s entire roster with the selected rows above; existing players not included will be removed.',
     reviewRows: raw => tradeScreenshotReviewRows(raw, state.players),
     validate: rows => { importTradePartnerRoster(state, partnerId, rows, true); },
     slotOptions: () => tradeImportSlots,
     apply: (rows, ilConfirmed) => t.importScreenshot(partnerId, rows, ilConfirmed),
     successMessage: count => `Imported ${count} players for ${partner.name}. Weekly lineups unchanged.`,
     applyLabel: count => `Replace saved roster with ${count}`,
+    completeCount: state.settings.rosterSlots.length,
+    capture: () => { const prev = t.workspace; return () => t.draft.updateTrades(prev); },
   }} />;
 }
